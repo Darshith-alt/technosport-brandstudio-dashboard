@@ -285,8 +285,8 @@ def multiselect_filter(container, label: str, series: pd.Series, key: str) -> li
 #     Style: all SKUs agency -> agency; agency + finished SKUs -> completed; any open SKU -> pending.
 #
 # Current setup:
-#   Photo Shoot: Inward -> Shoot (SKU) · Shoot -> Master Poster (style) · Shoot -> PDF (style)
-#                · Shoot -> MT Catalog Image (SKU)
+#   Photo Shoot: Inward -> Shoot (SKU) · Inward -> Master Poster (style) · Inward -> PDF (style)
+#                · Inward -> MT Catalog Image (SKU)
 #   Video Shoot: Inward -> GT Videos (style) · Inward -> MT Videos (style)
 
 BLANK_ACTUAL_STYLE = "pending"     # style with nothing finished:  "pending" | "skip"
@@ -302,11 +302,11 @@ TAT_SETUP = {
         "crew": ["photographer"], "shoot_outsourced": False,
         "shoot_tat": {"col": ["shoot tat"], "actual_col": ["actual shoot"], "tat": 2, "basis": "SKUs"},
         "steps": [
-            {"key": "poster", "label": "Shoot → Master Poster", "deliverable": ["master poster"],
+            {"key": "poster", "label": "Inward → Master Poster", "deliverable": ["master poster"],
              "tat_col": ["tat poster"], "actual_col": ["actual poster"], "tat": 7, "start": "shoot", "basis": "Styles"},
-            {"key": "pdf", "label": "Shoot → PDF", "deliverable": ["pdf"],
+            {"key": "pdf", "label": "Inward → PDF", "deliverable": ["pdf"],
              "tat_col": ["tat pdf"], "actual_col": ["actual pdf"], "tat": 15, "start": "shoot", "basis": "Styles"},
-            {"key": "mt", "label": "Shoot → MT Catalog Image", "deliverable": ["mt catalog image"],
+            {"key": "mt", "label": "Inward → MT Catalog Image", "deliverable": ["mt catalog image"],
              "tat_col": ["tat mt"], "actual_col": ["actual mt"], "tat": 3, "start": "shoot", "basis": "SKUs"},
         ],
     },
