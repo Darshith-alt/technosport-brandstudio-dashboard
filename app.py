@@ -462,7 +462,7 @@ def tat_read_rows(data: bytes, sheet: str, kind: str) -> list[dict]:
     for stp in setup["steps"]:
         c = need(stp["deliverable"])
         step_cols.append((stp["key"], edit_date_before(c), find_any(stp["tat_col"]),
-                          find_any(stp["actual_col"]), stp["tat"]))
+                          find_any(stp["actual_col"]), stp["tat"], c))
 
     def tat_of(row, col, dflt):
         if col < 0:
@@ -494,10 +494,16 @@ def tat_read_rows(data: bytes, sheet: str, kind: str) -> list[dict]:
         }
         if sh:
             o["tat"]["shoot"] = tat_of(row, c_shoot_tat, sh["tat"])
-        for key, d_col, t_col, a_col, dflt in step_cols:
+        for key, d_col, t_col, a_col, dflt, s_col in step_cols:
             edit_cell = row[d_col] if d_col > -1 else None
-            agency = _is_agency(edit_cell, setup.get("agency_words", ("agency",)))
-            nodate = bool(setup.get("nodate_words")) and _is_agency(edit_cell, setup["nodate_words"])
+            # "Done By Agency" can be typed in the Edit Date, the Editor Name or the status column
+            # (e.g. Edit Date blank, Editor Name + GT Videos = "Done By Agency") - any of them counts
+            cells = [edit_cell] + ([row[d_col + 1]] if d_col > -1 and d_col + 1 < s_col else []) + [row[s_col]]
+            words = setup.get("agency_words", ("agency",))
+            agency = _is_agency(edit_cell, words) or (
+                _day(edit_cell) is None and any(_is_agency(x, words) for x in cells[1:]))
+            nodate = bool(setup.get("nodate_words")) and agency and _day(edit_cell) is None and any(
+                _is_agency(x, setup["nodate_words"]) for x in cells)
             o["steps"][key] = {"date": None if agency else _day(edit_cell), "agency": agency and not nodate,
                                "nodate": nodate,
                                "actual": _num(row[a_col]) if a_col > -1 else None}
