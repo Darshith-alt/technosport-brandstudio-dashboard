@@ -344,6 +344,9 @@ TAT_SETUP = {
         "agency_words": ["agency", "pending on boy"],
         # Edit Date says "Done By Agency" and the Actual column is blank -> its own group "Done without date"
         "nodate_words": ["done by agency"],
+        # Budget DPT leaves out a video the SKU doesn't need - but only while its Edit Date is blank.
+        # If the Edit Date has a date, "Done By Agency" or "Pending on Boy", the work is still counted.
+        "budget_keeps_done": True,
         "shoot_tat": None,
         "steps": [
             {"key": "gt", "label": "Inward → GT Videos", "deliverable": ["gt videos", "gt video"],
@@ -580,7 +583,12 @@ def _needs_step(r: dict, stg: dict, setup: dict) -> bool:
     token = STEP_NEEDS.get(kind, {}).get(stg["key"])
     if token is None or not r.get("budget"):
         return True
-    return token in r["budget"]
+    if token in r["budget"]:
+        return True
+    if setup.get("budget_keeps_done"):
+        st_ = r.get("steps", {}).get(stg["key"], {})
+        return bool(st_.get("date") is not None or st_.get("agency") or st_.get("nodate"))
+    return False
 
 
 def tat_report(rows: list[dict], setup: dict, today_n: int) -> list[dict]:
