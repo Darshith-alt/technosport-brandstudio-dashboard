@@ -65,17 +65,25 @@ _force_shoot_start()
 
 # Budget DPT decides which deliverables a Photo Shoot SKU needs:
 #   GT only -> Master Poster + PDF · MT only -> MT catalog Image · GT + MT (or blank) -> all three
-BUDGET_NEEDS = (("GT", ("Master Poster", "PDF")), ("MT", ("MT catalog Image",)))
-STEP_NEEDS = {"poster": "GT", "pdf": "GT", "mt": "MT"}   # TAT steps (Photo Shoot) -> budget token
+# Video Shoot: GT only -> GT Videos · MT only -> MT Videos · GT + MT (or blank) -> both
+BUDGET_NEEDS = {
+    "photo": (("GT", ("Master Poster", "PDF")), ("MT", ("MT catalog Image",))),
+    "video": (("GT", ("GT Videos",)), ("MT", ("MT Videos",))),
+}
+STEP_NEEDS = {  # TAT step key -> budget token, per tracker
+    "photo shoot": {"poster": "GT", "pdf": "GT", "mt": "MT"},
+    "video shoot": {"gt": "GT", "mt": "MT"},
+}
 
 
 def _set_budget_rule() -> None:
     import dataclasses
     for name, c in list(tk.TRACKERS.items()):
-        if "photo" not in str(name).lower():
+        kind = next((k for k in BUDGET_NEEDS if k in str(name).lower()), None)
+        if kind is None:
             continue
         try:
-            tk.TRACKERS[name] = dataclasses.replace(c, required_by_budget=BUDGET_NEEDS)
+            tk.TRACKERS[name] = dataclasses.replace(c, required_by_budget=BUDGET_NEEDS[kind])
         except Exception:
             pass
 
@@ -331,6 +339,9 @@ TAT_SETUP = {
     },
     "video shoot": {
         "crew": ["videographer", "video grapher", "photographer"], "shoot_outsourced": True,
+        # Edit Date: a date = done by the employee · blank = not done ·
+        # "Done By Agency" or "Pending on Boy" = done by agency
+        "agency_words": ["agency", "pending on boy"],
         "shoot_tat": None,
         "steps": [
             {"key": "gt", "label": "Inward → GT Videos", "deliverable": ["gt videos", "gt video"],
@@ -405,8 +416,8 @@ def _num(v):
     return float(m.group(0)) if m else None
 
 
-def _is_agency(v) -> bool:
-    return isinstance(v, str) and "agency" in v.lower()
+def _is_agency(v, words=("agency",)) -> bool:
+    return isinstance(v, str) and any(w in re.sub(r"\s+", " ", v).lower() for w in words)
 
 
 @st.cache_data(show_spinner=False)
@@ -479,7 +490,7 @@ def tat_read_rows(data: bytes, sheet: str, kind: str) -> list[dict]:
             o["tat"]["shoot"] = tat_of(row, c_shoot_tat, sh["tat"])
         for key, d_col, t_col, a_col, dflt in step_cols:
             edit_cell = row[d_col] if d_col > -1 else None
-            agency = _is_agency(edit_cell)
+            agency = _is_agency(edit_cell, setup.get("agency_words", ("agency",)))
             o["steps"][key] = {"date": None if agency else _day(edit_cell), "agency": agency,
                                "actual": _num(row[a_col]) if a_col > -1 else None}
             o["tat"][key] = tat_of(row, t_col, dflt)
@@ -557,8 +568,9 @@ def _group_bucket(g: list[dict], stg: dict, today_n: int):
 
 
 def _needs_step(r: dict, stg: dict, setup: dict) -> bool:
-    """Photo Shoot: GT SKUs need Master Poster + PDF, MT SKUs need MT Catalog Image, GT + MT / blank need all."""
-    token = STEP_NEEDS.get(stg["key"]) if setup is TAT_SETUP["photo shoot"] else None
+    """Budget DPT: GT / MT / GT + MT decides which steps a SKU is counted in (blank = all steps)."""
+    kind = next((k for k, v in TAT_SETUP.items() if v is setup), None)
+    token = STEP_NEEDS.get(kind, {}).get(stg["key"])
     if token is None or not r.get("budget"):
         return True
     return token in r["budget"]
@@ -906,6 +918,11 @@ if tat_kind:
     except Exception as exc:
         tat_error = f"Could not build the TAT cards: {exc}"
 tat_cards = [tat_report_card(s_) for s_ in tat_stats]
+RULE_NOTE = {
+    "photo shoot": "Budget DPT: GT = Master Poster + PDF, MT = MT Catalog Image, GT + MT = all three",
+    "video shoot": "Budget DPT: GT = GT Videos, MT = MT Videos, GT + MT = both · Edit Date: date = done by "
+                   "employee, blank = not done, Done By Agency / Pending on Boy = done by agency",
+}
 sku_steps = [s_["label"] for s_ in tat_stats if s_["basis"] == "SKUs"]
 sku_note = (" and ".join(sku_steps) + " counted in SKUs, other steps in styles") if sku_steps \
     else "counted in styles"
@@ -914,8 +931,7 @@ kpi_html = (
     f"<div class='kpi-grid' style='grid-template-columns: repeat({len(status_tiles)}, minmax(0, 1fr))'>"
     + "".join(status_tiles) + "</div>"
     + (f"<div class='kpi-section'>Turnaround vs TAT <span>· {html.escape(sku_note)} · from the Actual columns "
-       "· calendar days · Budget DPT: GT = Master Poster + PDF, MT = MT Catalog Image, GT + MT = all three"
-       "</span></div>"
+       "· calendar days · " + html.escape(RULE_NOTE.get(tat_kind, "")) + "</span></div>"
        + f"<div class='tat-grid n{min(len(tat_cards), 4)}'>" + "".join(tat_cards) + "</div>"
        + "<div class='kpi-section'>TAT summary by step <span>· % = share of the step's counted total "
          "· not counted = not shot yet or no TAT</span></div>"
