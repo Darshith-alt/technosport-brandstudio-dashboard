@@ -342,6 +342,8 @@ TAT_SETUP = {
         # Edit Date: a date = done by the employee · blank = not done ·
         # "Done By Agency" or "Pending on Boy" = done by agency
         "agency_words": ["agency", "pending on boy"],
+        # Edit Date says "Done By Agency" and the Actual column is blank -> its own group "Done without date"
+        "nodate_words": ["done by agency"],
         "shoot_tat": None,
         "steps": [
             {"key": "gt", "label": "Inward → GT Videos", "deliverable": ["gt videos", "gt video"],
@@ -360,6 +362,7 @@ TAT_BUCKETS = [  # key, label, colour
     ("p_within", "Pending within TAT", charts.BLUE_MID),
     ("p_over", "Pending overdue", charts.ORANGE),
     ("agency", "Done by agency", getattr(charts, "AGENCY", "#6B4FA0")),
+    ("nodate", "Done by agency · without date", getattr(charts, "GREY", "#B7B4AB")),   # Video Shoot only
 ]
 _NUM_RE = re.compile(r"^\s*[-+]?(\d+\.?\d*|\.\d+)")
 _MDY_RE = re.compile(r"^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})")
@@ -491,7 +494,9 @@ def tat_read_rows(data: bytes, sheet: str, kind: str) -> list[dict]:
         for key, d_col, t_col, a_col, dflt in step_cols:
             edit_cell = row[d_col] if d_col > -1 else None
             agency = _is_agency(edit_cell, setup.get("agency_words", ("agency",)))
-            o["steps"][key] = {"date": None if agency else _day(edit_cell), "agency": agency,
+            nodate = bool(setup.get("nodate_words")) and _is_agency(edit_cell, setup["nodate_words"])
+            o["steps"][key] = {"date": None if agency else _day(edit_cell), "agency": agency and not nodate,
+                               "nodate": nodate,
                                "actual": _num(row[a_col]) if a_col > -1 else None}
             o["tat"][key] = tat_of(row, t_col, dflt)
         out.append(o)
@@ -520,7 +525,7 @@ def _stage_input(r: dict, stg: dict, today_n: int) -> dict:
             a = r["shoot_actual"]
         else:
             a = max(0, r["shoot"] - r["inward"]) if (r["shot"] and r["shoot"] is not None) else None
-        return {"actual": a, "start": r["inward"], "tat": r["tat"].get("shoot"), "agency": False}
+        return {"actual": a, "start": r["inward"], "tat": r["tat"].get("shoot"), "agency": False, "nodate": False}
     s_ = r["steps"][stg["key"]]
     start_ = r["inward"]
     if stg["start"] == "shoot":
@@ -529,7 +534,7 @@ def _stage_input(r: dict, stg: dict, today_n: int) -> dict:
     if act is None and s_["date"] is not None and start_ is not None:
         act = max(0, s_["date"] - start_)
     return {"actual": act, "start": start_, "tat": r["tat"].get(stg["key"]),
-            "agency": act is None and s_["agency"]}
+            "agency": act is None and s_["agency"], "nodate": act is None and s_.get("nodate", False)}
 
 
 def _group_bucket(g: list[dict], stg: dict, today_n: int):
@@ -540,7 +545,9 @@ def _group_bucket(g: list[dict], stg: dict, today_n: int):
     tat = tats[0]
     filled = [x["actual"] for x in g if x["actual"] is not None]
     agency_n = sum(1 for x in g if x["actual"] is None and x["agency"])
-    open_n = len(g) - len(filled) - agency_n
+    nodate_n = sum(1 for x in g if x["actual"] is None and x.get("nodate"))
+    open_n = len(g) - len(filled) - agency_n - nodate_n
+    handed = "agency" if agency_n else "nodate"                        # finished without our own date
     starts = [x["start"] for x in g if x["start"] is not None]
 
     def completed():
@@ -558,12 +565,12 @@ def _group_bucket(g: list[dict], stg: dict, today_n: int):
         return "p_within" if (today_n - s0) <= tat else "p_over"
 
     if open_n == 0:
-        return completed() if filled else "agency"                     # rules 2 and 7
-    if not filled and agency_n == 0:                                   # rule 3
+        return completed() if filled else handed                       # rules 2 and 7
+    if not filled and agency_n == 0 and nodate_n == 0:                 # rule 3
         mode = BLANK_ACTUAL_SKU if stg["basis"] == "SKUs" else BLANK_ACTUAL_STYLE
         return pending() if mode == "pending" else None
     if PARTIAL_STYLE == "completed":
-        return completed() if filled else "agency"
+        return completed() if filled else handed
     return pending()                                                   # rule 4
 
 
@@ -586,7 +593,8 @@ def tat_report(rows: list[dict], setup: dict, today_n: int) -> list[dict]:
     result = []
     for stg in tat_stages(setup):
         stat = {"key": stg["key"], "label": stg["label"], "tat": stg["tat"], "basis": stg["basis"],
-                "not_counted": 0, "tats": set(), **{k: 0 for k, _, _ in TAT_BUCKETS}}
+                "not_counted": 0, "tats": set(), **{k: 0 for k, _, _ in TAT_BUCKETS},
+                "has_nodate": bool(setup.get("nodate_words"))}
         groups = [[r] for r in rows] if stg["basis"] == "SKUs" else list(by_style.values())
         # leave out SKUs whose Budget DPT doesn't need this step (e.g. MT image for a GT-only SKU)
         groups = [[r for r in g if _needs_step(r, stg, setup)] for g in groups]
@@ -611,7 +619,9 @@ def _tat_text(stat: dict) -> str:
 
 def _buckets_for(stat: dict) -> list:
     """Inward -> Shoot has no edit date, so it has no 'Done by agency' bucket."""
-    return [b for b in TAT_BUCKETS if not (b[0] == "agency" and stat["key"] == "shoot")]
+    return [b for b in TAT_BUCKETS
+            if not (b[0] in ("agency", "nodate") and stat["key"] == "shoot")
+            and not (b[0] == "nodate" and not stat.get("has_nodate"))]
 
 
 def tat_report_card(stat: dict) -> str:
@@ -636,15 +646,16 @@ def tat_report_card(stat: dict) -> str:
 
 def tat_report_table(stats: list[dict]) -> str:
     dot = lambda c: f"<i style='background:{c}'></i>"
+    buckets_all = [b for b in TAT_BUCKETS if b[0] != "nodate" or any(x.get("has_nodate") for x in stats)]
     head = ("<tr><th>Step</th><th>TAT</th><th>Counted in</th><th class='num'>Counted</th>"
-            + "".join(f"<th class='num' colspan='2'>{dot(c)}{html.escape(lbl)}</th>" for _, lbl, c in TAT_BUCKETS)
+            + "".join(f"<th class='num' colspan='2'>{dot(c)}{html.escape(lbl)}</th>" for _, lbl, c in buckets_all)
             + "<th class='num'>Not counted</th></tr>")
     body = ""
     for i, s_ in enumerate(stats, start=1):
         keys = {k for k, _, _ in _buckets_for(s_)}
         cells = "".join(
             (f"<td class='num'>{s_[k]:,}</td><td class='pc'>{pct(s_[k], s_['counted'])}</td>" if k in keys
-             else "<td class='num'>–</td><td class='pc'></td>") for k, _, _ in TAT_BUCKETS)
+             else "<td class='num'>–</td><td class='pc'></td>") for k, _, _ in buckets_all)
         body += (f"<tr><td class='step'>{i}. {html.escape(s_['label'])}</td><td>{_tat_text(s_)} days</td>"
                  f"<td class='basis'>{s_['basis']}</td><td class='num'>{s_['counted']:,}</td>{cells}"
                  f"<td class='num'>{s_['not_counted']:,}</td></tr>")
@@ -660,6 +671,8 @@ def stage_completion_report(stats: list[dict]) -> str:
     head = ("<tr><th>Stage</th><th>Counted in</th><th class='num'>Total</th>"
             f"<th class='num' colspan='2'>{dot(charts.BLUE_DARK)}Completed</th>"
             f"<th class='num' colspan='2'>{dot(agency_c)}Done by agency</th>"
+            + (f"<th class='num' colspan='2'>{dot(getattr(charts, 'GREY', '#B7B4AB'))}Done by agency · without date</th>"
+               if any(x.get("has_nodate") for x in stats) else "") +
             f"<th class='num' colspan='2'>{dot(charts.ORANGE)}Pending</th>"
             "<th class='num'>Not counted</th></tr>")
     body = ""
@@ -669,6 +682,9 @@ def stage_completion_report(stats: list[dict]) -> str:
         pend = s_["p_within"] + s_["p_over"]
         ag = (f"<td class='num'>{s_['agency']:,}</td><td class='pc'>{pct(s_['agency'], total)}</td>"
               if s_["key"] != "shoot" else "<td class='num'>–</td><td class='pc'></td>")
+        if any(x.get("has_nodate") for x in stats):
+            ag += (f"<td class='num'>{s_['nodate']:,}</td><td class='pc'>{pct(s_['nodate'], total)}</td>"
+                   if s_["key"] != "shoot" else "<td class='num'>–</td><td class='pc'></td>")
         body += (f"<tr><td class='step'>{i}. {html.escape(s_['label'])}</td><td class='basis'>{s_['basis']}</td>"
                  f"<td class='num'>{total:,}</td>"
                  f"<td class='num'>{done:,}</td><td class='pc'>{pct(done, total)}</td>{ag}"
@@ -921,7 +937,8 @@ tat_cards = [tat_report_card(s_) for s_ in tat_stats]
 RULE_NOTE = {
     "photo shoot": "Budget DPT: GT = Master Poster + PDF, MT = MT Catalog Image, GT + MT = all three",
     "video shoot": "Budget DPT: GT = GT Videos, MT = MT Videos, GT + MT = both · Edit Date: date = done by "
-                   "employee, blank = not done, Done By Agency / Pending on Boy = done by agency",
+                   "employee, blank = not done, Pending on Boy = done by agency, Done By Agency with no Actual "
+                   "= done by agency · without date",
 }
 sku_steps = [s_["label"] for s_ in tat_stats if s_["basis"] == "SKUs"]
 sku_note = (" and ".join(sku_steps) + " counted in SKUs, other steps in styles") if sku_steps \
