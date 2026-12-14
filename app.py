@@ -63,6 +63,25 @@ def _force_shoot_start() -> None:
 
 _force_shoot_start()
 
+# Budget DPT decides which deliverables a Photo Shoot SKU needs:
+#   GT only -> Master Poster + PDF · MT only -> MT catalog Image · GT + MT (or blank) -> all three
+BUDGET_NEEDS = (("GT", ("Master Poster", "PDF")), ("MT", ("MT catalog Image",)))
+STEP_NEEDS = {"poster": "GT", "pdf": "GT", "mt": "MT"}   # TAT steps (Photo Shoot) -> budget token
+
+
+def _set_budget_rule() -> None:
+    import dataclasses
+    for name, c in list(tk.TRACKERS.items()):
+        if "photo" not in str(name).lower():
+            continue
+        try:
+            tk.TRACKERS[name] = dataclasses.replace(c, required_by_budget=BUDGET_NEEDS)
+        except Exception:
+            pass
+
+
+_set_budget_rule()
+
 st.set_page_config(page_title="Brand Studio · Shoot Dashboard", page_icon="📸", layout="wide",
                    initial_sidebar_state="auto")
 
@@ -418,6 +437,7 @@ def tat_read_rows(data: bytes, sheet: str, kind: str) -> list[dict]:
     c_inward, c_sku = need(["inward date", "inward"]), need(["sku"])
     c_style, c_shoot = find_any(["style code", "style"]), need(["shoot date"])
     c_crew = find_any(setup["crew"])
+    c_budget = find_any(["budget dpt", "budget"])
     sh = setup["shoot_tat"]
     c_shoot_tat = find_any(sh["col"]) if sh else -1
     c_shoot_act = find_any(sh["actual_col"]) if sh else -1
@@ -450,6 +470,10 @@ def tat_read_rows(data: bytes, sheet: str, kind: str) -> list[dict]:
             "shoot_outsourced": setup["shoot_outsourced"] and (
                 "outsourc" in str(shoot_cell or "").lower() or "outsourc" in str(crew_cell or "").lower()),
             "steps": {}, "tat": {},
+            "budget_text": re.sub(r"\s+", " ", str(row[c_budget])).strip()
+                           if c_budget > -1 and not _blank(row[c_budget]) else "",
+            "budget": set(re.findall(r"[A-Z]+", str(row[c_budget] or "").upper())) & {"GT", "MT"}
+                      if c_budget > -1 and not _blank(row[c_budget]) else set(),
         }
         if sh:
             o["tat"]["shoot"] = tat_of(row, c_shoot_tat, sh["tat"])
@@ -532,6 +556,14 @@ def _group_bucket(g: list[dict], stg: dict, today_n: int):
     return pending()                                                   # rule 4
 
 
+def _needs_step(r: dict, stg: dict, setup: dict) -> bool:
+    """Photo Shoot: GT SKUs need Master Poster + PDF, MT SKUs need MT Catalog Image, GT + MT / blank need all."""
+    token = STEP_NEEDS.get(stg["key"]) if setup is TAT_SETUP["photo shoot"] else None
+    if token is None or not r.get("budget"):
+        return True
+    return token in r["budget"]
+
+
 def tat_report(rows: list[dict], setup: dict, today_n: int) -> list[dict]:
     rows = [dict(r) for r in rows if r["inward"] <= today_n]
     for r in rows:
@@ -544,6 +576,9 @@ def tat_report(rows: list[dict], setup: dict, today_n: int) -> list[dict]:
         stat = {"key": stg["key"], "label": stg["label"], "tat": stg["tat"], "basis": stg["basis"],
                 "not_counted": 0, "tats": set(), **{k: 0 for k, _, _ in TAT_BUCKETS}}
         groups = [[r] for r in rows] if stg["basis"] == "SKUs" else list(by_style.values())
+        # leave out SKUs whose Budget DPT doesn't need this step (e.g. MT image for a GT-only SKU)
+        groups = [[r for r in g if _needs_step(r, stg, setup)] for g in groups]
+        groups = [g for g in groups if g]
         for g in groups:
             inputs = [_stage_input(r, stg, today_n) for r in g]
             b = _group_bucket(inputs, stg, today_n)
@@ -643,6 +678,8 @@ def tat_detail(rows: list[dict], setup: dict, today_n: int, stg: dict) -> pd.Dat
         for r in rows:
             by_style.setdefault(r["style"], []).append(r)
         groups = list(by_style.values())
+    groups = [[r for r in g if _needs_step(r, stg, setup)] for g in groups]
+    groups = [g for g in groups if g]
 
     def as_date(n):
         return date_cls.fromordinal(int(n)) if n is not None else None
@@ -667,6 +704,7 @@ def tat_detail(rows: list[dict], setup: dict, today_n: int, stg: dict) -> pd.Dat
         out.append({
             "_bucket": b,
             "Style code" if stg["basis"] == "Styles" else "SKU": g[0]["style"] if stg["basis"] == "Styles" else g[0]["sku"],
+            "Budget DPT": " / ".join(dict.fromkeys(r.get("budget_text") or "Not set" for r in g)),
             "SKUs": len(g),
             "SKU list": ", ".join(r["sku"] for r in g),
             "Rows in sheet": ", ".join(str(r["sheet_row"]) for r in g),
@@ -876,7 +914,8 @@ kpi_html = (
     f"<div class='kpi-grid' style='grid-template-columns: repeat({len(status_tiles)}, minmax(0, 1fr))'>"
     + "".join(status_tiles) + "</div>"
     + (f"<div class='kpi-section'>Turnaround vs TAT <span>· {html.escape(sku_note)} · from the Actual columns "
-       "· calendar days</span></div>"
+       "· calendar days · Budget DPT: GT = Master Poster + PDF, MT = MT Catalog Image, GT + MT = all three"
+       "</span></div>"
        + f"<div class='tat-grid n{min(len(tat_cards), 4)}'>" + "".join(tat_cards) + "</div>"
        + "<div class='kpi-section'>TAT summary by step <span>· % = share of the step's counted total "
          "· not counted = not shot yet or no TAT</span></div>"
