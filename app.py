@@ -631,6 +631,60 @@ def stage_completion_report(stats: list[dict]) -> str:
             f"<tbody>{body}</tbody></table></div>")
 
 
+def tat_detail(rows: list[dict], setup: dict, today_n: int, stg: dict) -> pd.DataFrame:
+    """One line per style (or SKU) for one step, with the same bucket the TAT cards use."""
+    rows = [dict(r) for r in rows if r["inward"] <= today_n]
+    for r in rows:
+        r["shot"] = r["shoot_outsourced"] or (r["shoot"] is not None and r["shoot"] <= today_n)
+    if stg["basis"] == "SKUs":
+        groups = [[r] for r in rows]
+    else:
+        by_style: dict[str, list] = {}
+        for r in rows:
+            by_style.setdefault(r["style"], []).append(r)
+        groups = list(by_style.values())
+
+    def as_date(n):
+        return date_cls.fromordinal(int(n)) if n is not None else None
+
+    out = []
+    for g in groups:
+        inputs = [_stage_input(r, stg, today_n) for r in g]
+        b = _group_bucket(inputs, stg, today_n)
+        if b is None:
+            continue
+        tat = next(x["tat"] for x in inputs if x["tat"] is not None)
+        filled = [x["actual"] for x in inputs if x["actual"] is not None]
+        starts = [x["start"] for x in inputs if x["start"] is not None]
+        if stg["key"] == "shoot":
+            done_on = [r["shoot"] for r in g if r["shoot"] is not None]
+        else:
+            done_on = [r["steps"][stg["key"]]["date"] for r in g if r["steps"][stg["key"]]["date"] is not None]
+        days_taken = max(filled) if filled and b.startswith("c_") else None
+        s0 = (max(starts) if stg["start"] == "shoot" else min(starts)) if starts else None
+        days_open = (today_n - s0) if (s0 is not None and b.startswith("p_")) else None
+        over = (days_taken - tat if b == "c_over" else days_open - tat if b == "p_over" else None)
+        out.append({
+            "_bucket": b,
+            "Style code" if stg["basis"] == "Styles" else "SKU": g[0]["style"] if stg["basis"] == "Styles" else g[0]["sku"],
+            "SKUs": len(g),
+            "SKU list": ", ".join(r["sku"] for r in g),
+            "Rows in sheet": ", ".join(str(r["sheet_row"]) for r in g),
+            "Inward date": as_date(min(r["inward"] for r in g)),
+            "Shoot date": as_date(max(r["shoot"] for r in g if r["shoot"] is not None))
+                          if any(r["shoot"] is not None for r in g) else None,
+            "Done on": as_date(max(done_on)) if done_on and b.startswith("c_") else None,
+            "TAT (days)": tat,
+            "Days taken": days_taken,
+            "Days pending": days_open,
+            "Days over TAT": over,
+        })
+    df_ = pd.DataFrame(out)
+    if not df_.empty:
+        df_ = df_.sort_values(["Days over TAT", "Inward date"], ascending=[False, True], na_position="last")
+    return df_
+
+
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
@@ -800,7 +854,7 @@ def stage_completion_table(frame: pd.DataFrame) -> str:
 
 # TAT cards and summary: read straight from the sheet with the Apps Script rules (see the TAT engine).
 tat_kind = next((k for k in TAT_SETUP if k in str(cfg.sheet).lower() or k in str(tracker_name).lower()), None)
-tat_stats, tat_error = [], ""
+tat_stats, tat_error, picked = [], "", []
 if tat_kind:
     try:
         tat_rows = tat_read_rows(data, cfg.sheet, tat_kind)
@@ -839,334 +893,57 @@ if tat_error:
 st.markdown(kpi_html, unsafe_allow_html=True)
 
 # ---------------------------------------------------------------------------
-# Tabs
+# TAT details: pick a step, then a status, to see the styles / SKUs in it
 # ---------------------------------------------------------------------------
-has_tat = bool(cfg.tat) and any(f"{r.deliverable}__tat_outcome" in df for r in cfg.tat)
-n_overdue = int(sum((df[f"{r.deliverable}__tat_outcome"] == "Overdue").sum()
-                    for r in cfg.tat if f"{r.deliverable}__tat_outcome" in df))
-tab_names = ["Overview"] + ([f"TAT ({n_overdue:,} overdue)"] if has_tat else []) + [
-    "Breakdowns", "Team", f"Pending ({n - n_complete:,})", f"Data quality ({len(issues):,})", "All data"]
-focus = None
-if has_tat:
-    focus_options = {cfg.label(r.deliverable): r.deliverable for r in cfg.tat if f"{r.deliverable}__tat_outcome" in df}
-    pick = st.segmented_control("Charts show TAT for", list(focus_options), default=list(focus_options)[0],
-                                required=True, key=f"{tracker_name}_focus")
-    focus = focus_options.get(pick) or next(iter(focus_options.values()))
-    focus_label = cfg.label(focus)
-TAT_NOTE = "Items completed after the TAT or without an edit date aren't shown."
-tabs = st.tabs(tab_names)
-tab_overview = tabs[0]
-tab_tat = tabs[1] if has_tat else None
-tab_break, tab_team, tab_pending, tab_quality, tab_data = tabs[-5:]
+if tat_stats:
+    with st.container(border=True, key="card_tat_detail"):
+        st.markdown("<p class='card-title'>TAT details</p>"
+                    "<p class='card-note'>Pick a step, then a status, to see the styles or SKUs in it. "
+                    "Same rules and counts as the cards above. Row numbers match the Google Sheet.</p>",
+                    unsafe_allow_html=True)
+        steps = {s_["label"]: s_ for s_ in tat_stats}
+        step_label = st.segmented_control("Charts show TAT for", list(steps), default=list(steps)[0],
+                                          required=True, key=f"{tracker_name}_tat_step")
+        stat = steps.get(step_label) or tat_stats[0]
+        stg = next(x for x in tat_stages(TAT_SETUP[tat_kind]) if x["label"] == stat["label"])
+        buckets = _buckets_for(stat)
+        options = {f"{lbl} ({stat[k]:,})": k for k, lbl, _ in buckets}
+        pick = st.segmented_control("Status", list(options), default=list(options)[0], required=True,
+                                    key=f"{tracker_name}_tat_bucket_{stat['key']}_{stat['basis']}")
+        bucket_key = options.get(pick, buckets[0][0])
+        bucket_label = next(lbl for k, lbl, _ in buckets if k == bucket_key)
 
-with tab_overview:
-    left, right = st.columns([1.15, 1])
-    if focus:
-        with left:
-            box = card("pipeline", "TAT status by step",
-                       "Styles: completed within TAT, overdue, and pending still within TAT. " + TAT_NOTE)
-            t = tk.tat_view_by_deliverable(df_style, cfg)
-            show_chart(box, charts.stacked_bars(t, charts.TAT_VIEW_COLORS, value_name="styles"), "pipeline", t)
-            box = card("weekly", f"{focus_label}: by inward week", "Styles grouped by the week they were inwarded.")
-            t = tk.tat_view_table(df_style, focus, "inward_week").sort_index()
-            tt = t.copy()
-            tt.index = [d.strftime("%d %b %Y") for d in tt.index]
-            show_chart(box, charts.stacked_columns(t, charts.TAT_VIEW_COLORS, "Inward week (starting Monday)", value_name="styles"), "weekly", tt)
-        with right:
-            box = card("category", f"{focus_label}: by super category")
-            t = tk.tat_view_table(df_style, focus, "super_category")
-            show_chart(box, charts.stacked_bars(t, charts.TAT_VIEW_COLORS, value_name="styles"), "category", t)
-            box = card("project", f"{focus_label}: by project (shoot type)")
-            t = tk.tat_view_table(df_style, focus, "project")
-            show_chart(box, charts.stacked_bars(t, charts.TAT_VIEW_COLORS, value_name="styles"), "project", t)
-    else:  # tracker without TAT (e.g. Video Shoot): progress by stage
-        sl = tk.status_long(df, cfg)
-        status_tbl = sl.pivot_table(index="Step", columns="Status", values="SKUs", aggfunc="sum", fill_value=0,
-                                    observed=True)
-        status_tbl = status_tbl.reindex(columns=[c for c in tk.STATUS_ORDER if c in status_tbl.columns])
-        weekly = pd.concat([
-            df.groupby("inward_week").size().rename("Inwarded"),
-            df.groupby("shoot_week").size().rename("Shot"),
-        ], axis=1, sort=True).fillna(0).astype(int).sort_index()
-        wt = weekly.copy()
-        wt.index = wt.index.strftime("%d %b %Y")
-        with left:
-            box = card("pipeline", "Pipeline status by step", "SKUs at each step: shoot first, then each deliverable.")
-            show_chart(box, charts.stacked_bars(status_tbl, charts.STATUS_COLORS), "pipeline", status_tbl)
-            box = card("weekly", "Inwarded vs shot, by week", "SKUs received in the studio and SKUs shot, per week.")
-            show_chart(box, charts.weekly_columns(weekly), "weekly", wt)
-        with right:
-            box = card("category", "Progress by super category", "Complete = every deliverable done.")
-            t = stage_table(df, "super_category")
-            show_chart(box, charts.stacked_bars(t, charts.STAGE_COLORS), "category", t)
-            box = card("project", "Progress by project (shoot type)")
-            t = stage_table(df, "project")
-            show_chart(box, charts.stacked_bars(t, charts.STAGE_COLORS), "project", t)
-
-if tab_tat is not None:
-    with tab_tat:
-        defaults = " / ".join(f"{r.default_days:g}" for r in cfg.tat)
-        start_txt = ", ".join(f"{'shoot' if r.start == 'shoot' else 'inward'} date for {cfg.label(r.deliverable)}"
-                              for r in cfg.tat)
-        st.markdown(
-            "<p class='section-note'>Calendar days from the start date (" + html.escape(start_txt) + ") to each "
-            "deliverable's Edit Date, compared with the TAT columns in the sheet "
-            f"(blank TAT cells use {defaults} days). <b>TAT date</b> = start date + TAT days. "
-            "<b>Overdue</b> = not done and the TAT date has passed. "
-            "<b>Pending · still within TAT</b> = not done and the TAT date hasn't come yet.</p>", unsafe_allow_html=True)
-        summary = tk.tat_summary(df, cfg)
-        st.dataframe(summary, width="stretch", hide_index=True, column_config={
-            "On-time %": st.column_config.ProgressColumn("On-time %", min_value=0, max_value=100, format="%d%%"),
-        })
-        c1, c2 = st.columns([1, 1.3])
-        with c1:
-            box = card("tat_avg", "Average days taken vs TAT",
-                       "Finished deliverables with an Edit Date. The black line is the TAT target.")
-            labels = {r.deliverable: cfg.label(r.deliverable) for r in cfg.tat if f"{r.deliverable}__tat_days" in df}
-            avg = pd.Series({labels[d]: df.loc[df[f"{d}__tat_outcome"].isin(["On time", "Late"]), f"{d}__tat_days"].mean()
-                             for d in labels})
-            target = pd.Series({labels[d]: df[f"{d}__tat_target"].median() for d in labels})
-            show_chart(box, charts.days_vs_target(avg, target), "tat_avg",
-                       pd.DataFrame({"Average days taken": avg.round(1), "TAT (days)": target}))
-        pend = tk.tat_pending(df, cfg, today)
-        with c2:
-            box = card("tat_due", "When pending items are due",
-                       "Pending deliverables by TAT date (start date + TAT days). Orange = overdue.")
-        if pend.empty:
-            show_chart(box, charts.due_columns(pd.Series(dtype=int), pd.Series(dtype=str)), "tat_due")
+        detail = tat_detail(picked, TAT_SETUP[tat_kind], today.toordinal(), stg)
+        shown = detail[detail["_bucket"] == bucket_key].drop(columns="_bucket") if not detail.empty else detail
+        unit = "SKU" if stat["basis"] == "SKUs" else "style"
+        st.markdown(f"<p class='section-note'><b>{len(shown):,}</b> {unit}{'s' if len(shown) != 1 else ''} · "
+                    f"{html.escape(stat['label'])} · {html.escape(bucket_label)}</p>", unsafe_allow_html=True)
+        if shown.empty:
+            st.info("Nothing in this status.")
         else:
-            today_ts = pd.Timestamp(today)
-            horizon = today_ts + pd.Timedelta(days=14)
-
-            def bucket(row) -> str:
-                if pd.isna(row["TAT due date"]):
-                    return "Not shot yet"
-                if row["Days left"] < 0:
-                    return "Overdue"
-                if row["TAT due date"] > horizon:
-                    return "Later"
-                return row["TAT due date"].strftime("%d %b")
-
-            pend["_bucket"] = pend.apply(bucket, axis=1)
-            dated = sorted({b for b in pend["_bucket"] if b not in ("Overdue", "Later", "Not shot yet")},
-                           key=lambda x: pd.Timestamp(f"{x} {today_ts.year}"))
-            order = (["Overdue"] if (pend["_bucket"] == "Overdue").any() else []) + dated + \
-                [b for b in ("Later", "Not shot yet") if (pend["_bucket"] == b).any()]
-            counts = pend["_bucket"].value_counts().reindex(order)
-            hover = pend.groupby("_bucket")["Deliverable"].apply(
-                lambda s: " · ".join(f"{k} {v}" for k, v in s.value_counts().items()))
-            show_chart(box, charts.due_columns(counts, hover), "tat_due",
-                       pd.crosstab(pend["_bucket"], pend["Deliverable"]).reindex(order))
-            pend = pend.drop(columns="_bucket")
-
-        box = card("tat_list", "Pending deliverables with TAT due dates",
-                   "Most urgent first. Row numbers match the Google Sheet.")
-        if pend.empty:
-            box.success("Nothing pending.")
-        else:
-            view = box.segmented_control("Show", ["All pending", "Overdue", "Due in next 7 days", "Not shot yet"],
-                                         default="All pending", key=f"{tracker_name}_tat_view")
-            shown_rows = pend
-            if view == "Overdue":
-                shown_rows = pend[pend["Days left"] < 0]
-            elif view == "Due in next 7 days":
-                shown_rows = pend[pend["Days left"].between(0, 7)]
-            elif view == "Not shot yet":
-                shown_rows = pend[pend["TAT due date"].isna()]
-            box.dataframe(shown_rows, width="stretch", hide_index=True, height=460, column_config={
-                "TAT due date": st.column_config.DateColumn(format="DD-MM-YYYY"),
-                "Start date": st.column_config.DateColumn(format="DD-MM-YYYY"),
-                "TAT (days)": st.column_config.NumberColumn(format="%d"),
-                "Days left": st.column_config.NumberColumn(format="%d", help="Negative = days past the TAT date"),
-            })
-            box.download_button("Download list (CSV)", shown_rows.to_csv(index=False).encode("utf-8-sig"),
-                                file_name=f"{cfg.name.lower().replace(' ', '_')}_tat_due_{today:%Y%m%d}.csv",
-                                mime="text/csv", icon=":material/download:")
-
-with tab_break:
-    def breakdown(dim: str, order: list | None = None) -> pd.DataFrame:
-        if focus:
-            return tk.tat_view_table(df_style, focus, dim, order)
-        return stage_table(df, dim, order)
-
-    colors = charts.TAT_VIEW_COLORS if focus else charts.STAGE_COLORS
-    prefix = f"{focus_label}: by" if focus else "Progress by"
-    c1, c2 = st.columns(2)
-    with c1:
-        all_verticals = breakdown("vertical")
-        shown = all_verticals.head(15)
-        note = (f"The {len(shown)} largest of {len(all_verticals)} verticals. The table has all of them."
-                if len(all_verticals) > len(shown) else "")
-        box = card("vertical", f"{prefix} vertical", note)
-        show_chart(box, charts.stacked_bars(shown, colors), "vertical", all_verticals)
-    with c2:
-        box = card("budget", f"{prefix} budget DPT (GT / MT)")
-        t = breakdown("budget", order=["GT", "MT", "GT + MT", "Not set"])
-        show_chart(box, charts.stacked_bars(t, colors), "budget", t)
-        box = card("ideal", f"{prefix} ideal for")
-        t = breakdown("ideal_for")
-        show_chart(box, charts.stacked_bars(t, colors), "ideal", t)
-
-    if focus:
-        box = card("styles", f"{focus_label}: by style",
-                   "One row per style code. Sorted by the most overdue SKUs.")
-        v = tk.tat_view(df, focus)
-        styles = pd.DataFrame({"style": df["style"], "vertical": df["vertical"], "project": df["project"],
-                               "inward": df["inward_date"], "group": v})
-        table = styles.groupby("style", dropna=False).agg(
-            Vertical=("vertical", "first"), Project=("project", "first"),
-            SKUs=("group", "size"), First_inward=("inward", "min"))
-        for g in tk.TAT_VIEW_ORDER:
-            table[g] = styles.assign(hit=styles["group"].eq(g)).groupby("style", dropna=False)["hit"].sum().astype(int)
-        table = table.loc[:, [c for c in table.columns if c not in tk.TAT_VIEW_ORDER or table[c].sum() > 0]]
-        sort_cols = [c for c in ["Overdue", "SKUs"] if c in table.columns]
-        table = table.sort_values(sort_cols, ascending=False).reset_index().rename(
-            columns={"style": "Style code", "First_inward": "First inward", "SKUs": "Total SKUs"})
-        table = table[[c for c in table.columns if c != "First inward"] + ["First inward"]]
-        box.dataframe(table, width="stretch", hide_index=True, height=min(38 + 35 * len(table), 460),
-                      column_config={"First inward": st.column_config.DateColumn(format="DD-MM-YYYY")})
-    else:
-        box = card("styles", "Progress by style", "One row per style code. Sorted by the most SKUs still open.")
-        styles = df.groupby("style", dropna=False).agg(
-            Vertical=("vertical", "first"), Project=("project", "first"), SKUs=("sku", "size"),
-            Shot=("shoot_status", lambda s: int(s.isin(tk.SHOT_STATUSES).sum())),
-            Complete=("stage", lambda s: int((s == "Complete").sum())),
-            Inward=("inward_date", "min"),
-        )
-        styles["Open"] = styles["SKUs"] - styles["Complete"]
-        styles["% complete"] = (styles["Complete"] / styles["SKUs"] * 100).round(0)
-        styles = styles.sort_values(["Open", "SKUs"], ascending=False).reset_index().rename(columns={"style": "Style code"})
-        box.dataframe(
-            styles, width="stretch", hide_index=True, height=min(38 + 35 * len(styles), 460),
-            column_config={
-                "% complete": st.column_config.ProgressColumn("% complete", min_value=0, max_value=100, format="%d%%"),
-                "Inward": st.column_config.DateColumn("First inward", format="DD-MM-YYYY"),
-            },
-        )
-
-with tab_team:
-    shot_df = df[df["shoot_status"].isin(tk.SHOT_STATUSES)]
-
-    def people_counts(frame: pd.DataFrame, column: str) -> pd.Series:
-        names = frame[column].map(lambda v: tk.split_people(v) or ["Not recorded"]).explode()
-        return names.value_counts()
-
-    c1, c2 = st.columns(2)
-    with c1:
-        box = card("crew", f"SKUs shot by {cfg.crew_label.lower()}")
-        s = people_counts(shot_df, "crew")
-        show_chart(box, charts.single_bars(s), "crew", s.rename("SKUs shot").to_frame())
-        box = card("stylist", "SKUs shot by stylist", "A SKU styled by two stylists counts for both.")
-        s = people_counts(shot_df, "stylist")
-        show_chart(box, charts.single_bars(s), "stylist", s.rename("SKUs shot").to_frame())
-    with c2:
-        box = card("model", "SKUs shot by model", "A SKU shot with two models counts for both.")
-        s = people_counts(shot_df, "model")
-        show_chart(box, charts.single_bars(s), "model", s.rename("SKUs shot").to_frame())
-        rows = []
-        for d in cfg.deliverables:
-            done = df[df[f"{d}__status"] == "Done"]
-            for editor in done[f"{d}__editor"].fillna("Not recorded"):
-                rows.append((editor, cfg.label(d)))
-        ed = pd.DataFrame(rows, columns=["Editor", "Deliverable"])
-        box = card("editor", "Deliverables marked Done, by editor",
-                   "Uses the Editor Name next to each deliverable. 'Not recorded' = Done with no editor name.")
-        s = ed["Editor"].value_counts() if not ed.empty else pd.Series(dtype=int)
-        tbl = pd.crosstab(ed["Editor"], ed["Deliverable"]) if not ed.empty else None
-        show_chart(box, charts.single_bars(s, value_name="deliverables"), "editor", tbl)
-
-with tab_pending:
-    open_df = df[df["stage"] != "Complete"].copy()
-    st.markdown("<p class='section-note'>Every SKU that isn't fully complete, oldest first. "
-                "Row numbers match the Google Sheet.</p>", unsafe_allow_html=True)
-    counts = {"Shoot": int((open_df["stage"] == "Pending shoot").sum())}
-    for d in cfg.deliverables:
-        counts[cfg.label(d)] = int(open_df["waiting_for"].str.contains(cfg.label(d), regex=False).sum())
-    st.markdown("".join(f"<span class='chip'>Waiting for {html.escape(k)}: <b>{v:,}</b></span>" for k, v in counts.items()),
-                unsafe_allow_html=True)
-    show = st.segmented_control("Show", ["All open", "Pending shoot", "In editing"], default="All open",
-                                key=f"{tracker_name}_pending_view")
-    if show in ("Pending shoot", "In editing"):
-        open_df = open_df[open_df["stage"] == show]
-    open_df = open_df.sort_values(["days_since_inward", "sheet_row"], ascending=[False, True])
-    pending_view = pd.DataFrame({
-        "Row in sheet": open_df["sheet_row"],
-        "SKU": open_df["sku"],
-        "Style": open_df["style"],
-        "Waiting for": open_df["waiting_for"],
-        "Days since inward": open_df["days_since_inward"],
-        "Inward date": open_df["inward_date"],
-        "Stage": open_df["stage"],
-        "Colour": open_df["colour"],
-        "Vertical": open_df["vertical"],
-        "Project": open_df["project"],
-        "Budget": open_df["budget"],
-        "Model": open_df["model"],
-        "Stylist": open_df["stylist"],
-    })
-    st.dataframe(pending_view, width="stretch", hide_index=True, height=520,
-                 column_config={"Waiting for": st.column_config.TextColumn(width="large"),
-                                "Inward date": st.column_config.DateColumn(format="DD-MM-YYYY"),
-                                "Days since inward": st.column_config.NumberColumn(format="%d")})
-    st.download_button("Download pending list (CSV)", pending_view.to_csv(index=False).encode("utf-8-sig"),
-                       file_name=f"{cfg.name.lower().replace(' ', '_')}_pending_{today:%Y%m%d}.csv",
-                       mime="text/csv", icon=":material/download:")
-
-with tab_quality:
-    st.markdown("<p class='section-note'>Rows in the sheet that need a fix. This list covers the whole "
-                f"'{html.escape(cfg.sheet)}' sheet (filters don't apply). The dashboard already reads around "
-                "these, but fixing them keeps the numbers right.</p>", unsafe_allow_html=True)
-    if issues.empty:
-        st.success("No data issues found.")
-    else:
-        summary = issues.groupby(["Severity", "Issue"]).size().rename("Rows").reset_index()
-        st.dataframe(summary, width="stretch", hide_index=True)
-        pick = st.selectbox("Show rows for", ["All issues"] + summary["Issue"].tolist(), key=f"{tracker_name}_issue")
-        detail = issues if pick == "All issues" else issues[issues["Issue"] == pick]
-        st.dataframe(detail, width="stretch", hide_index=True, height=420)
-        st.download_button("Download issue list (CSV)", detail.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=f"{cfg.name.lower().replace(' ', '_')}_data_issues_{today:%Y%m%d}.csv",
-                           mime="text/csv", icon=":material/download:")
-
-with tab_data:
-    export = pd.DataFrame({
-        "Row in sheet": df["sheet_row"], "SKU": df["sku"], "Style code": df["style"], "Colour": df["colour"],
-        "Size": df["size"], "Vertical": df["vertical"], "Super category": df["super_category"],
-        "Ideal for": df["ideal_for"], "Project": df["project"], "Budget DPT": df["budget"],
-        "Inward date": df["inward_date"], "Shoot status": df["shoot_status"], "Shoot date": df["shoot_date"],
-        cfg.crew_label: df["crew"], "Stylist": df["stylist"], "Model": df["model"],
-    })
-    for d in cfg.deliverables:
-        label = cfg.label(d)
-        export[f"{label} status"] = df[f"{d}__status"]
-        export[f"{label} edit date"] = df[f"{d}__edit_date"]
-        export[f"{label} editor"] = df[f"{d}__editor"]
-        export[f"{label} days from inward"] = df[f"{d}__days"]
-        if f"{d}__tat_outcome" in df:
-            export[f"{label} TAT (days)"] = df[f"{d}__tat_target"]
-            export[f"{label} TAT result"] = df[f"{d}__tat_outcome"]
-            export[f"{label} days over TAT"] = df[f"{d}__tat_days_over"]
-            export[f"{label} actual (sheet)"] = df[f"{d}__tat_sheet_actual"]
-    for r in cfg.tat:
-        if r.deliverable not in cfg.deliverables and f"{r.deliverable}__tat_outcome" in df:  # e.g. Shoot
-            label = cfg.label(r.deliverable)
-            export[f"{label} TAT (days)"] = df[f"{r.deliverable}__tat_target"]
-            export[f"{label} TAT result"] = df[f"{r.deliverable}__tat_outcome"]
-            export[f"{label} days over TAT"] = df[f"{r.deliverable}__tat_days_over"]
-            export[f"{label} actual (sheet)"] = df[f"{r.deliverable}__tat_sheet_actual"]
-    if "tat_status_sheet" in df:
-        export["TAT Status (sheet)"] = df["tat_status_sheet"]
-    export["Stage"] = df["stage"]
-    export["Waiting for"] = df["waiting_for"]
-    export["Days since inward"] = df["days_since_inward"]
-    export["Inward → shoot (days)"] = df["days_inward_to_shoot"]
-    export["Shoot → last edit (days)"] = df["days_shoot_to_edit"]
-    export["Inward → last edit (days)"] = df["days_inward_to_last_edit"]
-    export["Number of assets"] = df["assets"]
-    date_cols = {c: st.column_config.DateColumn(format="DD-MM-YYYY") for c in export.columns if "date" in c.lower()}
-    st.markdown(f"<p class='section-note'>{len(export):,} rows after filters, cleaned (status spelling, dates, "
-                "budget and names made consistent).</p>", unsafe_allow_html=True)
-    st.dataframe(export, width="stretch", hide_index=True, height=560, column_config=date_cols)
-    st.download_button("Download filtered data (CSV)", export.to_csv(index=False).encode("utf-8-sig"),
-                       file_name=f"{cfg.name.lower().replace(' ', '_')}_{today:%Y%m%d}.csv",
-                       mime="text/csv", icon=":material/download:")
+            # keep only the columns that mean something for this status
+            if bucket_key.startswith("c_"):
+                shown = shown.drop(columns=["Days pending"])
+            elif bucket_key.startswith("p_"):
+                shown = shown.drop(columns=["Done on", "Days taken"])
+            else:  # agency
+                shown = shown.drop(columns=["Done on", "Days taken", "Days pending", "Days over TAT"])
+            if bucket_key in ("c_within", "p_within") and "Days over TAT" in shown:
+                shown = shown.drop(columns=["Days over TAT"])
+            if stat["basis"] == "SKUs":
+                shown = shown.drop(columns=["SKUs", "SKU list"])
+            st.dataframe(shown, width="stretch", hide_index=True, height=min(38 + 35 * len(shown), 560),
+                         column_config={
+                             "Inward date": st.column_config.DateColumn(format="DD-MM-YYYY"),
+                             "Shoot date": st.column_config.DateColumn(format="DD-MM-YYYY"),
+                             "Done on": st.column_config.DateColumn(format="DD-MM-YYYY"),
+                             "TAT (days)": st.column_config.NumberColumn(format="%g"),
+                             "Days taken": st.column_config.NumberColumn(format="%g"),
+                             "Days pending": st.column_config.NumberColumn(format="%g"),
+                             "Days over TAT": st.column_config.NumberColumn(format="%g"),
+                             "SKU list": st.column_config.TextColumn(width="large"),
+                         })
+            st.download_button(
+                "Download list (CSV)", shown.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"{cfg.name.lower().replace(' ', '_')}_{stat['key']}_{bucket_key}_{today:%Y%m%d}.csv",
+                mime="text/csv", icon=":material/download:")
