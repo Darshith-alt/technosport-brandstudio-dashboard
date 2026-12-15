@@ -351,10 +351,13 @@ TAT_SETUP = {
         "steps": [
             {"key": "gt", "label": "Inward → GT Videos", "deliverable": ["gt videos", "gt video"],
              "tat_col": ["tat gt video", "tat gt videos"], "actual_col": ["actual gt video", "actual gt videos"],
-             "tat": 15, "start": "inward", "basis": "Styles"},
+             "tat": 15, "start": "inward", "basis": "Styles", "days_from_dates": True},
+            # The sheet's "Actual MT Video" column counts from the SHOOT date, not the inward date.
+            # days_from_dates = True: days = Edit Date - Inward Date, worked out here; the sheet's
+            # Actual column is only used when the Edit Date has no real date.
             {"key": "mt", "label": "Inward → MT Videos", "deliverable": ["mt videos", "mt video"],
              "tat_col": ["tat mt video", "tat mt videos"], "actual_col": ["actual mt video", "actual mt videos"],
-             "tat": 3, "start": "inward", "basis": "Styles"},
+             "tat": 3, "start": "inward", "basis": "Styles", "days_from_dates": True},
         ],
     },
 }
@@ -540,8 +543,8 @@ def _stage_input(r: dict, stg: dict, today_n: int) -> dict:
     if stg["start"] == "shoot":
         start_ = r["shoot"] if (r["shoot"] is not None and r["shoot"] <= today_n) else None
     act = s_["actual"]
-    if act is None and s_["date"] is not None and start_ is not None:
-        act = max(0, s_["date"] - start_)
+    if s_["date"] is not None and start_ is not None and (act is None or stg.get("days_from_dates")):
+        act = max(0, s_["date"] - start_)   # Edit Date - start date (inward or shoot, per the step)
     return {"actual": act, "start": start_, "tat": r["tat"].get(stg["key"]),
             "agency": act is None and s_["agency"], "nodate": act is None and s_.get("nodate", False)}
 
