@@ -340,10 +340,10 @@ TAT_SETUP = {
     "video shoot": {
         "crew": ["videographer", "video grapher", "photographer"], "shoot_outsourced": True,
         # Edit Date: a date = done by the employee · blank = not done ·
-        # "Done By Agency" or "Pending on Boy" = done by agency
-        "agency_words": ["agency", "pending on boy"],
-        # Edit Date says "Done By Agency" and the Actual column is blank -> its own group "Done without date"
-        "nodate_words": ["done by agency"],
+        # no date but text like "Done", "Done By Agency" or "Pending on Boy" = done (counted in "Done by agency")
+        "agency_words": ["agency", "pending on boy", "done"],
+        # No separate "Done by agency · without date" group for Video Shoot
+        "nodate_words": [],
         # Budget DPT leaves out a video the SKU doesn't need - but only while its Edit Date is blank.
         # If the Edit Date has a date, "Done By Agency" or "Pending on Boy", the work is still counted.
         "budget_keeps_done": True,
@@ -357,7 +357,7 @@ TAT_SETUP = {
             # Actual column is only used when the Edit Date has no real date.
             {"key": "mt", "label": "Inward → MT Videos", "deliverable": ["mt videos", "mt video"],
              "tat_col": ["tat mt video", "tat mt videos"], "actual_col": ["actual mt video", "actual mt videos"],
-             "tat": 3, "start": "inward", "basis": "Styles", "days_from_dates": True},
+             "tat": 3, "start": "inward", "basis": "SKUs", "days_from_dates": True},   # counted per SKU
         ],
     },
 }
@@ -748,7 +748,8 @@ def tat_detail(rows: list[dict], setup: dict, today_n: int, stg: dict) -> pd.Dat
         over = (days_taken - tat if b == "c_over" else days_open - tat if b == "p_over" else None)
         out.append({
             "_bucket": b,
-            "Style code" if stg["basis"] == "Styles" else "SKU": g[0]["style"] if stg["basis"] == "Styles" else g[0]["sku"],
+            "Style code": g[0]["style"],
+            **({} if stg["basis"] == "Styles" else {"SKU": g[0]["sku"]}),
             "Budget DPT": " / ".join(dict.fromkeys(r.get("budget_text") or "Not set" for r in g)),
             "SKUs": len(g),
             "SKU list": ", ".join(r["sku"] for r in g),
@@ -954,8 +955,8 @@ tat_cards = [tat_report_card(s_) for s_ in tat_stats]
 RULE_NOTE = {
     "photo shoot": "Budget DPT: GT = Master Poster + PDF, MT = MT Catalog Image, GT + MT = all three",
     "video shoot": "Budget DPT: GT = GT Videos, MT = MT Videos, GT + MT = both · Edit Date: date = done by "
-                   "employee, blank = not done, Pending on Boy = done by agency, Done By Agency with no Actual "
-                   "= done by agency · without date",
+                   "employee, blank = not done, no date but Done / Done By Agency / Pending on Boy = done "
+                   "(counted in Done by agency)",
 }
 sku_steps = [s_["label"] for s_ in tat_stats if s_["basis"] == "SKUs"]
 sku_note = (" and ".join(sku_steps) + " counted in SKUs, other steps in styles") if sku_steps \
